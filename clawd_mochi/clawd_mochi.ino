@@ -22,6 +22,10 @@
 #include <math.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
+#include <ESPmDNS.h>
+
+#include "mi_outline_sparse.h"  // GIF: mi 表情 (稀疏存储, 155×155×28帧)
 
 // ── Pins ──────────────────────────────────────────────────────
 #define TFT_CS  4
@@ -65,6 +69,29 @@ uint8_t  animSpeed    = 1;   // 1=slow(default) 2=normal 3=fast
 
 uint16_t animBgColor  = 0;   // background for eye/logo animations
 uint16_t drawBgColor  = 0;   // background for canvas
+uint16_t miFb[232 * 232];    // 小猫动画帧缓冲 (107KB, 1.5x scaled)
+
+// ── Mood / Claude Code state ──────────────────────────────────
+enum Mood { MOOD_IDLE, MOOD_BUSY, MOOD_DONE, MOOD_APPROVAL };
+Mood        currentMood    = MOOD_IDLE;
+bool        autoMood       = true;   // false = manual web control, true = Claude-driven
+bool        moodDirty      = false;  // true = mood changed during animation, apply when done
+unsigned long moodChangedAt = 0;
+unsigned long lastBusyBeat  = 0;
+#define BUSY_TIMEOUT_MS  25000   // no BUSY signal for 25s → auto back to IDLE
+#define DONE_DURATION_MS  4000   // show DONE expression for 4s → back to IDLE
+unsigned long busyBlinkAt     = 0;
+bool          busyBlinkClosed = false;
+
+// ── Approval animation (non-blocking Mi GIF) ─────────────────
+uint8_t  approvalFrame    = 0;
+unsigned long approvalFrameAt = 0;
+#define APPROVAL_FRAME_MS  50   // ~20fps for approval animation
+
+// ── WiFi credentials (stored in NVS flash) ────────────────────
+Preferences prefs;
+String      staSSID, staPass;
+bool        wifiSTAconnected = false;
 
 // ── Terminal ──────────────────────────────────────────────────
 #define TERM_COLS      15
@@ -421,6 +448,7 @@ void animNormalEyes() {
   drawNormalEyes(0, true);  delay(speedMs(70));
   drawNormalEyes(0, false);
   busy = false;
+  if (moodDirty) applyMoodDisplay();
 }
 
 void animSquishEyes() {
@@ -431,6 +459,7 @@ void animSquishEyes() {
   }
   drawSquishEyes(false);
   busy = false;
+  if (moodDirty) applyMoodDisplay();
 }
 
 void animLogoReveal() {
@@ -448,6 +477,49 @@ void animLogoReveal() {
   drawLogoFilled(animBgColor, C_WHITE);
   delay(1500);
   busy = false;
+  if (moodDirty) applyMoodDisplay();
+}
+
+// ═════════════════════════════════════════════════════════════
+//  GIF ANIMATION — 稀疏存储 (mi_outline_sparse.h)
+//  黑底橘色线条，1.5x 缩放 (232×232)，居中显示
+//  ═════════════════════════════════════════════════════════════
+
+// Draw one sparse frame: black bg, orange outline, 1.5x scale
+// 1x data (155×155) → 1.5x in 232×232 framebuffer → single SPI burst
+void drawMiFrameScaled(uint8_t frame) {
+  // 1. Fill framebuffer black
+  memset(miFb, 0x00, sizeof(miFb));
+
+  // 2. Draw sparse pixels at 1.5x scale into framebuffer
+  uint16_t count = pgm_read_word(&MI_sparse_counts[frame]);
+  const uint8_t* data = (const uint8_t*)pgm_read_ptr(&MI_sparse_frames[frame]);
+  for (uint16_t i = 0; i < count; i++) {
+    int16_t sx = (int16_t)pgm_read_byte(&data[i * 4 + 0]) * 3 / 2;
+    int16_t sy = (int16_t)pgm_read_byte(&data[i * 4 + 1]) * 3 / 2;
+    // Draw 2×2 block in framebuffer
+    miFb[sy * 232 + sx]         = C_ORANGE;
+    miFb[sy * 232 + sx + 1]     = C_ORANGE;
+    miFb[(sy + 1) * 232 + sx]   = C_ORANGE;
+    miFb[(sy + 1) * 232 + sx + 1] = C_ORANGE;
+  }
+
+  // 3. Single SPI burst to screen, centered
+  tft.drawRGBBitmap(4, 4, miFb, 232, 232);
+}
+
+void animMiSparse() {
+  busy = true;
+
+  for (uint8_t loop = 0; loop < 255; loop++) {
+    for (uint8_t f = 0; f < MI_FRAME_COUNT; f++) {
+      drawMiFrameScaled(f);
+      server.handleClient();
+      delay(20);
+    }
+  }
+  busy = false;
+  if (moodDirty) applyMoodDisplay();
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -594,6 +666,11 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
     <span class="nm">Canvas</span>
     <span class="ht">draw on display</span>
   </button>
+  <button class="vbtn" data-v="4" onclick="setView(4)">
+    <span class="ic">&#128518;</span>
+    <span class="nm">Mi Expression</span>
+    <span class="ht">custom mi GIF anim</span>
+  </button>
 </div>
 
 <div class="sec">// speed</div>
@@ -602,6 +679,20 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
   <input type="range" id="spd" min="1" max="3" value="1" step="1" oninput="setSpeed(this.value)">
   <span class="sv" id="spdV">slow</span>
 </div>
+
+<div class="sec">// wifi setup</div>
+<div class="ctrl" style="flex-wrap:wrap">
+  <div class="ci" style="flex:2;min-width:120px;display:flex;flex-direction:column;gap:4px;align-items:stretch">
+    <input class="tin" id="wifiSSID" type="text" placeholder="WiFi name (SSID)" style="font-size:12px;padding:8px;color:#e8e4dc">
+  </div>
+  <div class="ci" style="flex:2;min-width:120px;display:flex;flex-direction:column;gap:4px;align-items:stretch">
+    <input class="tin" id="wifiPass" type="password" placeholder="WiFi password" style="font-size:12px;padding:8px;color:#e8e4dc">
+  </div>
+  <div class="ci" style="flex:0;min-width:52px;display:flex;flex-direction:column;gap:4px">
+    <button class="tgo" style="font-size:16px;padding:8px 14px" onclick="saveWiFi()">&#8629;</button>
+  </div>
+</div>
+<div id="wifiStatus" style="width:100%;max-width:390px;font-size:9px;color:#5a5048;text-align:center;margin-top:-6px"></div>
 
 <div class="ctrl">
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
@@ -711,7 +802,7 @@ async function setSpeed(v) {
 async function setView(v) {
   if (isBusy || termOpen || canvasOpen) return;
   if (v === 3) { toggleCanvas(); return; }  // canvas button in grid
-  const keys = ['w','s','d'];
+  const keys = ['w','s','d',null,'m'];      // 0=normal, 1=squish, 2=code, 4=mi
   if (!await req('/cmd?k=' + keys[v])) return;
   activeView = v;
   document.querySelectorAll('.vbtn').forEach(b =>
@@ -855,6 +946,24 @@ async function clearAll() {
   toast('cleared');
 }
 
+// ── WiFi config ──────────────────────────────────────────────────
+async function saveWiFi() {
+  const ssid = document.getElementById('wifiSSID').value.trim();
+  const pass = document.getElementById('wifiPass').value.trim();
+  if (!ssid || !pass) { toast('enter SSID and password', false); return; }
+  const ok = await req('/wifi/set?ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass));
+  if (ok) toast('WiFi saved — ESP restarting...');
+}
+
+async function loadWiFiInfo() {
+  try {
+    const r = await fetch('/wifi/info');
+    const j = await r.json();
+    const el = document.getElementById('wifiStatus');
+    el.textContent = 'mode: ' + j.mode + ' | ' + j.ip + ' | mDNS: ' + j.mDNS;
+  } catch(e) {}
+}
+
 // Init: sync speed and backlight from ESP32, reset bg to default
 (async () => {
   try {
@@ -872,6 +981,8 @@ async function clearAll() {
       b.classList.remove('on'); b.classList.add('dim');
     }
   } catch(e) {}
+  // Load WiFi status
+  loadWiFiInfo();
   // Always reset bg picker to default orange on page load
   document.getElementById('bgCol').value = '#aa4818';
   redrawCanvas('#aa4818');
@@ -909,6 +1020,7 @@ void routeCmd() {
     case 'd':
       currentView = VIEW_CODE; drawCodeView();
       termMode = true; termClear(); termFullRedraw(); break;
+    case 'm': currentView = VIEW_EYES_NORMAL; animMiSparse(); break;
     case 'a':
       currentView = VIEW_EYES_NORMAL;
       animLogoReveal();
@@ -1016,7 +1128,201 @@ void routeState() {
   server.send(200, "application/json", j);
 }
 
+// ── Mood route: /mood?state=BUSY|IDLE|DONE (called by Claude Code hooks) ──
+void routeMood() {
+  if (server.hasArg("state")) {
+    String s = server.arg("state");
+    if (s == "BUSY")      { autoMood = true; setMood(MOOD_BUSY); }
+    else if (s == "IDLE") { autoMood = true; setMood(MOOD_IDLE); }
+    else if (s == "DONE") { autoMood = true; setMood(MOOD_DONE); }
+    else if (s == "APPROVAL") { autoMood = true; setMood(MOOD_APPROVAL); }
+    else { autoMood = false; }  // any other value disables auto mood
+  }
+  server.send(200, "application/json", "{\"ok\":1}");
+}
+
+// ── WiFi config route: /wifi/set?ssid=X&pass=Y ───────────────
+void routeWiFiSet() {
+  if (server.hasArg("ssid") && server.hasArg("pass")) {
+    prefs.putString("ssid", server.arg("ssid"));
+    prefs.putString("pass", server.arg("pass"));
+    server.send(200, "application/json", "{\"ok\":1,\"msg\":\"saved, restarting...\"}");
+    delay(500);
+    ESP.restart();
+  } else {
+    server.send(400, "application/json", "{\"e\":1,\"msg\":\"missing ssid or pass\"}");
+  }
+}
+
+// ── WiFi info route: /wifi/info → returns current connection status ──
+void routeWiFiInfo() {
+  String j = "{\"mode\":\"";
+  j += wifiSTAconnected ? "STA" : "AP";
+  j += "\",\"ip\":\"";
+  j += wifiSTAconnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+  j += "\",\"ssid\":\"";
+  j += wifiSTAconnected ? staSSID : AP_SSID;
+  j += "\",\"mDNS\":\"clawd-mochi.local\"";
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
 void routeNotFound() { server.send(404, "text/plain", "not found"); }
+
+// ═════════════════════════════════════════════════════════════
+//  WIFI — Smart connect (STA with AP fallback)
+// ═════════════════════════════════════════════════════════════
+
+bool tryConnectSTA() {
+  staSSID = prefs.getString("ssid", "");
+  staPass = prefs.getString("pass", "");
+  if (staSSID.length() == 0) return false;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(staSSID.c_str(), staPass.c_str());
+
+  // Show connection attempt on screen
+  tft.fillScreen(C_DARKBG);
+  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
+  tft.setCursor(16, 40); tft.print("Connecting to");
+  tft.setTextColor(C_WHITE); tft.setTextSize(2);
+  tft.setCursor(16, 68); tft.print(staSSID);
+  tft.setTextColor(C_MUTED); tft.setTextSize(1);
+  tft.setCursor(16, 100); tft.print("waiting...");
+
+  for (uint8_t i = 0; i < 24; i++) {   // ~12s timeout
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiSTAconnected = true;
+
+      // Try mDNS
+      if (MDNS.begin("clawd-mochi")) {
+        MDNS.addService("http", "tcp", 80);
+      }
+
+      // Show success screen briefly
+      tft.fillScreen(C_DARKBG);
+      tft.setTextColor(C_GREEN); tft.setTextSize(3);
+      tft.setCursor(28, 60); tft.print("Connected!");
+      tft.setTextColor(C_WHITE); tft.setTextSize(2);
+      tft.setCursor(16, 104); tft.print(WiFi.localIP().toString());
+      tft.setTextColor(C_MUTED); tft.setTextSize(1);
+      tft.setCursor(16, 140); tft.print("clawd-mochi.local");
+      delay(1500);
+      return true;
+    }
+    tft.print(".");
+    delay(500);
+  }
+  return false;
+}
+
+void startAPMode() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+
+  tft.fillScreen(C_DARKBG);
+  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
+  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
+  tft.setCursor(12, 16);  tft.print("WiFi: ClaWD-Mochi");
+  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
+  tft.setCursor(12, 44);  tft.print("password: clawd1234");
+  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
+  tft.setCursor(12, 68);  tft.print("Open browser:");
+  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
+  tft.setCursor(12, 94);  tft.print("192.168.4.1");
+  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
+  tft.setCursor(12, 124); tft.print("Config WiFi in settings");
+}
+
+void initWiFi() {
+  // Try STA first, fall back to AP
+  if (tryConnectSTA()) {
+    // Connected to home WiFi — Claude Code can reach us
+    return;
+  }
+  // No saved credentials or connection failed — AP mode
+  startAPMode();
+}
+
+// ═════════════════════════════════════════════════════════════
+//  MOOD — Auto expression state machine (Claude Code driven)
+// ═════════════════════════════════════════════════════════════
+
+void applyMoodDisplay() {
+  if (busy) { moodDirty = true; return; }  // deferred — will apply when animation ends
+  moodDirty = false;
+  switch (currentMood) {
+    case MOOD_IDLE:
+    case MOOD_BUSY:
+      drawNormalEyes();
+      break;
+    case MOOD_DONE:
+      drawSquishEyes(false);   // happy "> <" expression
+      break;
+    case MOOD_APPROVAL:
+      tft.fillScreen(ST77XX_BLACK); // clear entire screen to black
+      approvalFrame = 0;            // start Mi animation from first frame
+      approvalFrameAt = 0;
+      break;
+  }
+}
+
+void setMood(Mood m) {
+  currentMood = m;
+  moodChangedAt = millis();
+  if (m == MOOD_BUSY) {
+    lastBusyBeat = millis();
+    busyBlinkAt = 0;        // force first blink immediately
+    busyBlinkClosed = false;
+  }
+  if (m == MOOD_APPROVAL) {
+    approvalFrame = 0;      // reset Mi animation
+    approvalFrameAt = 0;
+  }
+  if (!busy) applyMoodDisplay();
+}
+
+void updateMood() {
+  if (!autoMood) return;
+
+  // BUSY → IDLE after timeout (no heartbeat from Claude Code)
+  if (currentMood == MOOD_BUSY && (millis() - lastBusyBeat > BUSY_TIMEOUT_MS)) {
+    setMood(MOOD_IDLE);
+  }
+
+  // DONE → IDLE after DONE_DURATION_MS
+  if (currentMood == MOOD_DONE && (millis() - moodChangedAt > DONE_DURATION_MS)) {
+    setMood(MOOD_IDLE);
+  }
+}
+
+// ── BUSY: rapid blink animation (called from loop, non-blocking) ──
+//     Eyes blink open/closed every ~500ms — clearly different from IDLE
+void busyTick() {
+  if (!autoMood || currentMood != MOOD_BUSY || busy) return;
+
+  if (millis() - busyBlinkAt > 500) {
+    busyBlinkAt = millis();
+    busyBlinkClosed = !busyBlinkClosed;
+    drawNormalEyes(0, busyBlinkClosed);
+  }
+}
+
+// ── APPROVAL: non-blocking Mi GIF frame-by-frame animation ──────
+//     Plays cat animation while waiting for user to approve a tool call.
+//     Interruptible — mood change stops animation immediately.
+void approvalTick() {
+  if (!autoMood || currentMood != MOOD_APPROVAL || busy) return;
+
+  unsigned long now = millis();
+  if (now - approvalFrameAt < APPROVAL_FRAME_MS) return;
+  approvalFrameAt = now;
+
+  drawMiFrameScaled(approvalFrame);
+
+  approvalFrame++;
+  if (approvalFrame >= MI_FRAME_COUNT) approvalFrame = 0;
+}
 
 // ═════════════════════════════════════════════════════════════
 //  SETUP
@@ -1044,23 +1350,9 @@ void setup() {
   // ── Logo shown once at startup ─────────────────────────────
   animLogoReveal();
 
-  // ── Start WiFi ─────────────────────────────────────────────
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-
-  // ── WiFi info screen (stays until first web request) ───────
-  tft.fillScreen(C_DARKBG);
-  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
-  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
-  tft.setCursor(12, 16);  tft.print("WiFi: ClaWD-Mochi");
-  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
-  tft.setCursor(12, 44);  tft.print("password: clawd1234");
-  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
-  tft.setCursor(12, 68);  tft.print("Open browser:");
-  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
-  tft.setCursor(12, 94);  tft.print("192.168.4.1");
-  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
-  tft.setCursor(12, 124); tft.print("press any button to start");
+  // ── Start WiFi (STA first, AP fallback) ────────────────────
+  prefs.begin("clawd-mochi", false);
+  initWiFi();
 
   // ── Register routes ────────────────────────────────────────
   server.on("/",            HTTP_GET, routeRoot);
@@ -1073,6 +1365,9 @@ void setup() {
   server.on("/draw/stroke", HTTP_GET, routeDrawStroke);
   server.on("/backlight",   HTTP_GET, routeBacklight);
   server.on("/state",       HTTP_GET, routeState);
+  server.on("/mood",        HTTP_GET, routeMood);
+  server.on("/wifi/set",    HTTP_GET, routeWiFiSet);
+  server.on("/wifi/info",   HTTP_GET, routeWiFiInfo);
   server.onNotFound(routeNotFound);
   server.begin();
 
@@ -1084,4 +1379,11 @@ void setup() {
 //  LOOP
 // ═════════════════════════════════════════════════════════════
 
-void loop() { server.handleClient(); }
+void loop() {
+  server.handleClient();
+  if (autoMood) {
+    updateMood();      // check BUSY timeout / DONE duration
+    busyTick();        // non-blocking BUSY wiggle animation
+    approvalTick();    // non-blocking Mi GIF for APPROVAL state
+  }
+}

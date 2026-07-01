@@ -3,9 +3,11 @@
   <img src="pics/clawd_mochi_banner.png" alt="Clawd Mochi Logo" width="700"/>
 </p>
 
-# Clawd Mochi 🦀🤖
+# Clawd Mochi Monitor 🦀🤖
 
-A physical desk companion inspired by **Clawd** — the pixel-crab mascot of Claude Code by Anthropic. An ESP32-C3 drives a 1.54" color TFT display and hosts a mobile web controller — no app, no internet, no cloud required.
+A physical **Claude Code status monitor** in the shape of Clawd — the pixel-crab mascot by Anthropic. An ESP32-C3 drives a 1.54" color TFT display that **reacts to Claude Code's working state in real time**: blinks when thinking, smiles when done, and plays a cat animation when waiting for your approval.
+
+Also works as a standalone desk companion with animated expressions, an interactive terminal, and a phone-controlled drawing canvas — no app, no internet, no cloud required.
 
 **Cost: ~$6–8 · Build time: ~1 hour · Skill level: Beginner**
 
@@ -25,7 +27,20 @@ A physical desk companion inspired by **Clawd** — the pixel-crab mascot of Cla
 
 ## What it does
 
-Clawd Mochi sits on your desk and shows animated expressions on a small color display. You control it from any phone or browser by connecting to its built-in WiFi hotspot:
+Clawd Mochi Monitor sits on your desk and **reflects Claude Code's state through animated expressions**. When you're using Claude Code on your computer, the little crab on your desk reacts:
+
+| Claude Code state | Display expression | Description |
+| --- | --- | --- |
+| **Idle** | `■ ■` normal eyes | Static square eyes — waiting for work |
+| **Busy** | `■ ■` rapid blink | Eyes blinking fast — Claude is thinking |
+| **Done** | `> <` squish eyes | Happy squint — task completed! |
+| **Approval** | 🐱 cat animation | Mi cat GIF looping — waiting for your approval |
+
+The state is sent from Claude Code to the ESP32 via HTTP hooks — no cloud, no pairing, just local WiFi.
+
+### Also works standalone
+
+Without Claude Code, it's a fun desk companion you control from any phone or browser via its built-in WiFi hotspot:
 
 - **Normal eyes** — pixel-art square eyes with wiggle and blink animations
 - **Squish eyes** — `> <` happy squint with open/close animation
@@ -141,6 +156,53 @@ You should see the web controller:
 
 ---
 
+## Claude Code Integration
+
+The main feature of Clawd Mochi Monitor — it reacts to Claude Code's working state automatically.
+
+### How it works
+
+Claude Code hooks send HTTP requests to the ESP32's `/mood` endpoint whenever its state changes. The device then switches the display expression accordingly.
+
+```
+Claude Code (your computer)  ──HTTP──▶  ESP32 (your desk)  ──▶  expression change
+```
+
+### Supported states
+
+| State | Trigger | Display | Auto-timeout |
+| ----- | ------- | ------- | ------------ |
+| `IDLE` | Claude Code is idle / waiting for input | Normal eyes `■ ■` | — |
+| `BUSY` | Claude Code is processing / thinking | Rapid blink | 25s → back to IDLE |
+| `DONE` | Task completed successfully | Happy squish `> <` | 4s → back to IDLE |
+| `APPROVAL` | Waiting for user to approve a tool call | Mi cat GIF animation | Until state changes |
+
+### Setting up hooks
+
+Add hooks to your Claude Code configuration that call the ESP32 when state changes. Example hook script:
+
+```bash
+# Send mood state to Clawd Mochi Monitor
+curl -s "http://clawd-mochi.local/mood?state=BUSY"   # Claude started working
+curl -s "http://clawd-mochi.local/mood?state=DONE"   # Task finished
+curl -s "http://clawd-mochi.local/mood?state=APPROVAL"  # Waiting for approval
+curl -s "http://clawd-mochi.local/mood?state=IDLE"   # Back to idle
+```
+
+You can also use the IP address directly: `http://192.168.4.1/mood?state=BUSY`
+
+### Testing
+
+A PowerShell test script is included to try all states without Claude Code:
+
+```powershell
+.\tools\test_mood.ps1                    # test all states in sequence
+.\tools\test_mood.ps1 -State BUSY       # test a single state for 30s
+.\tools\test_mood.ps1 -IP 192.168.4.1   # use IP instead of mDNS
+```
+
+---
+
 ## 3D case
 
 The electronics case (body + back) is in the `clawd_mochi` model folder:
@@ -220,6 +282,8 @@ delay(speedMs(8)); // lower = faster
 
 Contributions are very welcome! Here are some ideas:
 
+- **New mood states** — add more Claude Code states or richer expressions for existing ones
+- **Hook scripts** — ready-made Claude Code hook configs for different platforms
 - **New animations** — add new expressions, transitions, or idle behaviors
 - **New views** — weather display, clock, notification badges, pixel art scenes
 - **Sound** — add a small buzzer for sound effects
